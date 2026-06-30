@@ -9,6 +9,7 @@ import MultiSelect from '../components/MultiSelect';
 import VillageSummaryTable from '../components/VillageSummaryTable';
 import UserManagementModal from '../components/UserManagementModal';
 import PhotoLightbox from '../components/PhotoLightbox';
+import FileTracker from '../components/FileTracker';
 import { buildMediaUrl } from '../utils/media';
 
 // Debounce helper
@@ -799,6 +800,12 @@ const AdminDashboard = () => {
                                 >
                                     <Users size={16} /> Users
                                 </button>
+                                <button
+                                    onClick={() => setViewMode('filetracker')}
+                                    className={`px-4 py-1.5 rounded-md text-sm font-medium flex items-center gap-2 transition ${viewMode === 'filetracker' ? 'bg-white text-indigo-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+                                >
+                                    <FileText size={16} /> File Tracker
+                                </button>
                             </div>
 
                             <div className="relative w-full md:w-64 lg:w-96">
@@ -1235,6 +1242,8 @@ const AdminDashboard = () => {
                                 Showing {mapWorks.length} works (Full Dataset)
                             </div>
                         </div>
+                    ) : viewMode === 'filetracker' ? (
+                        <FileTracker />
                     ) : viewMode === 'summary' ? (
                         <VillageSummaryTable data={summaryData} />
                     ) : viewMode === 'users' ? (

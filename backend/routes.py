@@ -17,6 +17,83 @@ import pdf_generator
 
 router = APIRouter()
 
+# ============================================================
+# File Movement / Workflow Tracking configuration & helpers
+# ============================================================
+# The lifecycle stages of a DMF work file, in order.
+FILE_STAGES = [
+    "Demand",
+    "AS Approved",
+    "Tender",
+    "Work Order",
+    "Execution",
+    "MB / Bill Submitted",
+    "Payment Process",
+    "Completed",
+]
+
+# The desks a physical file can sit on, in rough pipeline order.
+FILE_HOLDERS = [
+    "Agency / Field",
+    "DMF Clerk",
+    "DMF Engineer",
+    "Finance Officer",
+    "Budget Section",
+    "DMF Head",
+    "CEO Office",
+    "DM Office",
+    "Treasury",
+    "Closed / Filed",
+]
+
+# Files sitting at one desk longer than this are flagged as delayed.
+DELAY_THRESHOLD_DAYS = 15
+
+def derive_stage_from_status(status: Optional[str]) -> str:
+    """Provide a sensible default lifecycle stage for works that have not yet
+    been manually tracked, so the board is meaningful from day one."""
+    s = (status or "").strip().lower()
+    if "complet" in s:
+        return "Completed"
+    if "cc not come" in s or "cc pending" in s:
+        return "MB / Bill Submitted"
+    if "progress" in s or "ongoing" in s:
+        return "Execution"
+    return "Demand"
+
+def compute_days_pending(stage_since):
+    """Whole days the file has been sitting at the current desk."""
+    if not stage_since:
+        return None
+    delta = datetime.utcnow() - stage_since
+    return max(delta.days, 0)
+
+def serialize_file_movement(m):
+    return {
+        "id": m.id,
+        "stage": m.stage,
+        "holder": m.holder,
+        "note": m.note,
+        "moved_by": m.moved_by,
+        "moved_at": m.moved_at.isoformat() + "Z" if m.moved_at else None,
+        "days_in_previous": m.days_in_previous,
+    }
+
+def file_status_payload(work):
+    """Current file-tracking snapshot for a single work."""
+    days_pending = compute_days_pending(work.stage_since)
+    return {
+        "work_id": work.id,
+        "current_stage": work.current_stage or derive_stage_from_status(work.current_status),
+        "stage_is_derived": work.current_stage is None,
+        "current_holder": work.current_holder,
+        "stage_since": work.stage_since.isoformat() + "Z" if work.stage_since else None,
+        "days_pending": days_pending,
+        "is_tracked": work.current_holder is not None,
+        "is_delayed": bool(days_pending is not None and days_pending > DELAY_THRESHOLD_DAYS),
+    }
+
+
 
 def serialize_work_photo(photo):
     return {
@@ -1912,3 +1989,224 @@ async def delete_user(
     user.is_active = False
     db.commit()
     return {"message": f"User '{user.username}' deactivated"}
+
+
+# ============================================================
+# File Movement / Workflow Tracking endpoints
+# ============================================================
+
+@router.get("/file-config")
+async def get_file_config():
+    """Stages and holders used by the file-tracking UI (keeps dropdowns in sync)."""
+    return {
+        "stages": FILE_STAGES,
+        "holders": FILE_HOLDERS,
+        "delay_threshold_days": DELAY_THRESHOLD_DAYS,
+    }
+
+@router.get("/works/{work_id}/file-movements")
+async def get_file_movements(
+    work_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """Current file-tracking snapshot + full movement history for one work."""
+    work = db.query(models.Work).filter(models.Work.id == work_id).first()
+    if not work:
+        raise HTTPException(status_code=404, detail="Work not found")
+
+    movements = (
+        db.query(models.FileMovement)
+        .filter(models.FileMovement.work_id == work_id)
+        .order_by(models.FileMovement.moved_at.desc(), models.FileMovement.id.desc())
+        .all()
+    )
+
+    payload = file_status_payload(work)
+    payload["history"] = [serialize_file_movement(m) for m in movements]
+    return payload
+
+class MoveFileRequest(BaseModel):
+    stage: Optional[str] = None
+    holder: str
+    note: Optional[str] = None
+
+@router.post("/works/{work_id}/move-file")
+async def move_file(
+    work_id: int,
+    payload: MoveFileRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """
+    Log a file movement: the file has moved to `holder` at lifecycle `stage`.
+    Any authenticated user (DMF clerk / officer / admin) may record a movement.
+    This is the single write action that powers the live file register.
+    """
+    work = db.query(models.Work).filter(models.Work.id == work_id).first()
+    if not work:
+        raise HTTPException(status_code=404, detail="Work not found")
+
+    if not auth.check_work_access(current_user, work):
+        raise HTTPException(status_code=403, detail="Not authorized for this work")
+
+    holder = (payload.holder or "").strip()
+    if not holder:
+        raise HTTPException(status_code=400, detail="Holder is required")
+
+    stage = (payload.stage or work.current_stage or derive_stage_from_status(work.current_status)).strip()
+
+    # Days spent at the previous desk (for the audit trail).
+    days_in_previous = compute_days_pending(work.stage_since)
+
+    now = datetime.utcnow()
+    movement = models.FileMovement(
+        work_id=work_id,
+        stage=stage,
+        holder=holder,
+        note=(payload.note or "").strip() or None,
+        moved_by=current_user.username,
+        moved_at=now,
+        days_in_previous=days_in_previous,
+    )
+    db.add(movement)
+
+    # Update the work's live position.
+    work.current_stage = stage
+    work.current_holder = holder
+    work.stage_since = now
+
+    db.commit()
+    db.refresh(work)
+
+    result = file_status_payload(work)
+    result["message"] = "File movement recorded"
+    return result
+
+@router.get("/file-tracker")
+async def file_tracker(
+    response: Response,
+    holder: Optional[str] = Query(None),
+    delayed_only: bool = Query(False),
+    include_untracked: bool = Query(False),
+    department: Optional[List[str]] = Query(None),
+    block: Optional[List[str]] = Query(None),
+    panchayat: Optional[List[str]] = Query(None),
+    agency: Optional[List[str]] = Query(None),
+    year: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """
+    The live file register: works whose file is currently being tracked
+    (have a holder), ordered by how long they have been sitting (most overdue first).
+    Respects the same access scope as the rest of the app.
+    """
+    query = build_works_query(
+        db, current_user,
+        department=department, block=block, panchayat=panchayat,
+        agency=agency, year=year, search=search,
+    )
+
+    if not include_untracked:
+        query = query.filter(models.Work.current_holder.isnot(None))
+
+    if holder:
+        query = query.filter(models.Work.current_holder == holder)
+
+    # Oldest stage_since first => most days pending first. Nulls (untracked) last.
+    query = query.order_by(
+        models.Work.stage_since.is_(None),
+        models.Work.stage_since.asc(),
+    )
+
+    total_count = query.count()
+    response.headers["X-Total-Count"] = str(total_count)
+
+    works = query.offset(skip).limit(limit).all()
+
+    work_ids = [w.id for w in works]
+    movement_counts = {}
+    if work_ids:
+        rows = (
+            db.query(models.FileMovement.work_id, func.count(models.FileMovement.id))
+            .filter(models.FileMovement.work_id.in_(work_ids))
+            .group_by(models.FileMovement.work_id)
+            .all()
+        )
+        movement_counts = {wid: cnt for wid, cnt in rows}
+
+    result = []
+    for w in works:
+        snap = file_status_payload(w)
+        if delayed_only and not snap["is_delayed"]:
+            continue
+        snap.update({
+            "work_name": w.work_name,
+            "work_name_brief": w.work_name_brief,
+            "work_code": w.work_code,
+            "block": w.block,
+            "panchayat": w.panchayat,
+            "agency_name": w.agency_name,
+            "department": w.department,
+            "sanctioned_amount": w.sanctioned_amount,
+            "current_status": w.current_status,
+            "movement_count": movement_counts.get(w.id, 0),
+        })
+        result.append(snap)
+
+    return result
+
+@router.get("/file-tracker/summary")
+async def file_tracker_summary(
+    department: Optional[List[str]] = Query(None),
+    block: Optional[List[str]] = Query(None),
+    panchayat: Optional[List[str]] = Query(None),
+    agency: Optional[List[str]] = Query(None),
+    year: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """Aggregate counts for the file-tracker header: total tracked, delayed, and breakdown by holder."""
+    query = build_works_query(
+        db, current_user,
+        department=department, block=block, panchayat=panchayat,
+        agency=agency, year=year, search=search,
+    ).filter(models.Work.current_holder.isnot(None))
+
+    works = query.with_entities(
+        models.Work.current_holder, models.Work.stage_since
+    ).all()
+
+    total_tracked = len(works)
+    delayed = 0
+    by_holder = {}
+    for holder, stage_since in works:
+        days = compute_days_pending(stage_since)
+        if days is not None and days > DELAY_THRESHOLD_DAYS:
+            delayed += 1
+        key = holder or "Unassigned"
+        if key not in by_holder:
+            by_holder[key] = {"holder": key, "count": 0, "delayed": 0}
+        by_holder[key]["count"] += 1
+        if days is not None and days > DELAY_THRESHOLD_DAYS:
+            by_holder[key]["delayed"] += 1
+
+    # Order holders by the canonical pipeline order, then any extras.
+    ordered = []
+    for h in FILE_HOLDERS:
+        if h in by_holder:
+            ordered.append(by_holder.pop(h))
+    ordered.extend(by_holder.values())
+
+    return {
+        "total_tracked": total_tracked,
+        "delayed": delayed,
+        "delay_threshold_days": DELAY_THRESHOLD_DAYS,
+        "by_holder": ordered,
+    }
+

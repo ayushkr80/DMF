@@ -35,7 +35,10 @@ async def catch_exceptions_middleware(request, call_next):
     except Exception as e:
         import traceback
         with open("/tmp/backend_error.log", "a") as f:
-            f.write(f"\n\n--- ERROR AT {datetime.now()} ---\n")
+            f.write(f"
+
+--- ERROR AT {datetime.now()} ---
+")
             f.write(traceback.format_exc())
         raise e
 
@@ -58,13 +61,11 @@ def get_errors():
             return {"log": f.read()}
     return {"message": "No error log found"}
 
-
 @app.get("/api/health")
 def health_check():
     if STARTUP_ERROR:
         return {"status": "error", "detail": STARTUP_ERROR}
     return {"status": "ok"}
-
 
 # Try to Import Core Logic
 try:
@@ -72,6 +73,7 @@ try:
     from database import SessionLocal, engine, Base
     import ingester
     import init_admin
+    import migrate
     from routes import router
 
     # Serve Uploads
@@ -163,6 +165,7 @@ try:
     def startup():
         try:
             Base.metadata.create_all(bind=engine)
+            migrate.run_migrations(engine)
             init_admin.create_admin_if_missing()
             
             scheduler.add_job(run_scheduled_sync, 'interval', hours=24)
@@ -171,7 +174,7 @@ try:
         except Exception as e:
             logger.critical(f"Startup Event Error: {e}")
 
-
 except Exception as e:
-    STARTUP_ERROR = f"{str(e)}\n{traceback.format_exc()}"
+    STARTUP_ERROR = f"{str(e)}
+{traceback.format_exc()}"
     logger.critical(f"CRITICAL IMPORT ERROR: {STARTUP_ERROR}")

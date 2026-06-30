@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Calendar, MapPin, IndianRupee, Image as ImageIcon, History, CheckCircle, Clock, AlertCircle, Camera, Upload, Trash2 } from 'lucide-react';
+import { FileText, ArrowRight, Send } from 'lucide-react';
+
 import api from '../api';
 import { useAuth } from '../contexts/AuthContext';
 import PhotoLightbox from './PhotoLightbox';
@@ -24,6 +26,76 @@ const WorkDetailDrawer = ({ work, isOpen, onClose, hideUpload = false }) => {
     const [editingPhoto, setEditingPhoto] = useState(null);
     const [isEditingUserRemark, setIsEditingUserRemark] = useState(false);
     const [tempUserRemark, setTempUserRemark] = useState('');
+
+    // File movement / workflow tracking state
+    const [fileStatus, setFileStatus] = useState(null);
+    const [fileConfig, setFileConfig] = useState({ stages: [], holders: [], delay_threshold_days: 15 });
+    const [showMoveForm, setShowMoveForm] = useState(false);
+    const [moveForm, setMoveForm] = useState({ stage: '', holder: '', note: '' });
+    const [savingMove, setSavingMove] = useState(false);
+
+    useEffect(() => {
+        if (work && isOpen) {
+            fetchFileConfig();
+            fetchFileStatus();
+        } else {
+            setFileStatus(null);
+            setShowMoveForm(false);
+        }
+    }, [work, isOpen]);
+
+    const fetchFileConfig = async () => {
+        try {
+            const res = await api.get('/file-config');
+            setFileConfig(res.data);
+        } catch (err) {
+            console.error("Failed to fetch file config", err);
+        }
+    };
+
+    const fetchFileStatus = async () => {
+        try {
+            const res = await api.get(`/works/${work.id}/file-movements`);
+            setFileStatus(res.data);
+            setMoveForm({
+                stage: res.data.current_stage || '',
+                holder: res.data.current_holder || '',
+                note: ''
+            });
+        } catch (err) {
+            console.error("Failed to fetch file status", err);
+        }
+    };
+
+    const handleMoveFile = async () => {
+        if (!moveForm.holder) {
+            alert('Please select who is currently holding the file.');
+            return;
+        }
+        setSavingMove(true);
+        try {
+            await api.post(`/works/${work.id}/move-file`, {
+                stage: moveForm.stage || null,
+                holder: moveForm.holder,
+                note: moveForm.note || null,
+            });
+            setShowMoveForm(false);
+            await fetchFileStatus();
+        } catch (err) {
+            console.error("Failed to record file movement", err);
+            alert(err.response?.data?.detail || 'Failed to update file status.');
+        } finally {
+            setSavingMove(false);
+        }
+    };
+
+    const pendingColor = (days) => {
+        if (days === null || days === undefined) return 'text-gray-400';
+        if (days > (fileConfig.delay_threshold_days || 15)) return 'text-red-600';
+        if (days > 7) return 'text-amber-600';
+        return 'text-green-600';
+    };
+
 
     useEffect(() => {
         if (work && isOpen) {
@@ -198,7 +270,134 @@ const WorkDetailDrawer = ({ work, isOpen, onClose, hideUpload = false }) => {
                         </span>
                     </div>
 
-                    {/* ========== SITE PHOTOS SECTION ========== */}
+                                        {/* ========== FILE TRACKING SECTION ========== */}
+                    <div className="mb-8 rounded-xl border border-indigo-100 bg-indigo-50/40 overflow-hidden">
+                        <div className="flex items-center justify-between px-4 py-2.5 bg-indigo-600 text-white">
+                            <h4 className="text-sm font-bold uppercase tracking-wide flex items-center gap-2">
+                                <FileText size={16} /> File Tracking
+                            </h4>
+                            {isLoggedIn && (
+                                <button
+                                    onClick={() => setShowMoveForm(v => !v)}
+                                    className="flex items-center gap-1.5 bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-lg text-xs font-bold transition"
+                                >
+                                    {showMoveForm ? 'Close' : 'Update File Status'}
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="p-4">
+                            {/* Current snapshot */}
+                            <div className="grid grid-cols-3 gap-3 text-center">
+                                <div className="bg-white rounded-lg p-2 border border-indigo-100">
+                                    <p className="text-[10px] text-gray-500 uppercase font-semibold">Stage</p>
+                                    <p className="text-sm font-bold text-indigo-900 leading-tight mt-1">
+                                        {fileStatus?.current_stage || '-'}
+                                    </p>
+                                    {fileStatus?.stage_is_derived && (
+                                        <p className="text-[9px] text-gray-400 italic mt-0.5">auto</p>
+                                    )}
+                                </div>
+                                <div className="bg-white rounded-lg p-2 border border-indigo-100">
+                                    <p className="text-[10px] text-gray-500 uppercase font-semibold">Currently With</p>
+                                    <p className="text-sm font-bold text-indigo-900 leading-tight mt-1">
+                                        {fileStatus?.current_holder || <span className="text-gray-400 font-normal italic text-xs">Not in register</span>}
+                                    </p>
+                                </div>
+                                <div className="bg-white rounded-lg p-2 border border-indigo-100">
+                                    <p className="text-[10px] text-gray-500 uppercase font-semibold">Days Pending</p>
+                                    <p className={`text-xl font-extrabold leading-tight mt-1 ${pendingColor(fileStatus?.days_pending)}`}>
+                                        {fileStatus?.days_pending ?? '-'}
+                                    </p>
+                                </div>
+                            </div>
+
+                            {fileStatus?.is_delayed && (
+                                <div className="mt-3 flex items-center gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                                    <AlertCircle size={14} /> Delayed: this file has been at the same desk for over {fileConfig.delay_threshold_days} days.
+                                </div>
+                            )}
+
+                            {/* Update form */}
+                            {isLoggedIn && showMoveForm && (
+                                <div className="mt-4 bg-white rounded-lg border border-indigo-200 p-3 space-y-3">
+                                    <div>
+                                        <label className="text-[11px] font-bold text-gray-600 uppercase">Stage</label>
+                                        <select
+                                            value={moveForm.stage}
+                                            onChange={(e) => setMoveForm(f => ({ ...f, stage: e.target.value }))}
+                                            className="w-full mt-1 border rounded-lg p-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        >
+                                            <option value="">Keep current / auto</option>
+                                            {fileConfig.stages.map(s => <option key={s} value={s}>{s}</option>)}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="text-[11px] font-bold text-gray-600 uppercase">Move file to (Currently With) *</label>
+                                        <select
+                                            value={moveForm.holder}
+                                            onChange={(e) => setMoveForm(f => ({ ...f, holder: e.target.value }))}
+                                            className="w-full mt-1 border rounded-lg p-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        >
+                                            <option value="">Select desk / officer...</option>
+                                            {fileConfig.holders.map(h => <option key={h} value={h}>{h}</option>)}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="text-[11px] font-bold text-gray-600 uppercase">Note (optional)</label>
+                                        <input
+                                            type="text"
+                                            value={moveForm.note}
+                                            onChange={(e) => setMoveForm(f => ({ ...f, note: e.target.value }))}
+                                            placeholder="e.g. sent for financial approval"
+                                            className="w-full mt-1 border rounded-lg p-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        />
+                                    </div>
+                                    <button
+                                        onClick={handleMoveFile}
+                                        disabled={savingMove}
+                                        className="w-full flex items-center justify-center gap-2 bg-indigo-600 text-white py-2 rounded-lg text-sm font-bold hover:bg-indigo-700 transition disabled:opacity-60"
+                                    >
+                                        <Send size={14} /> {savingMove ? 'Saving...' : 'Record Movement'}
+                                    </button>
+                                </div>
+                            )}
+
+                            {/* Movement history */}
+                            {fileStatus?.history?.length > 0 && (
+                                <div className="mt-4">
+                                    <p className="text-[11px] font-bold text-gray-500 uppercase mb-2">Movement History</p>
+                                    <div className="space-y-2">
+                                        {fileStatus.history.map((m) => (
+                                            <div key={m.id} className="bg-white rounded-lg border border-gray-100 px-3 py-2 text-xs">
+                                                <div className="flex items-center justify-between">
+                                                    <span className="font-bold text-indigo-800 flex items-center gap-1">
+                                                        {m.stage} <ArrowRight size={11} className="text-gray-400" /> {m.holder}
+                                                    </span>
+                                                    <span className="text-gray-400">
+                                                        {m.moved_at ? new Date(m.moved_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : ''}
+                                                    </span>
+                                                </div>
+                                                {m.note && <p className="text-gray-600 mt-1 italic">"{m.note}"</p>}
+                                                <p className="text-[10px] text-gray-400 mt-1">
+                                                    by {m.moved_by || 'unknown'}
+                                                    {m.days_in_previous != null && ` · ${m.days_in_previous} day(s) at previous desk`}
+                                                </p>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            {fileStatus && !fileStatus.is_tracked && fileStatus.history?.length === 0 && (
+                                <p className="mt-3 text-xs text-gray-500 italic text-center">
+                                    This file is not yet in the live register. Use "Update File Status" to start tracking its movement.
+                                </p>
+                            )}
+                        </div>
+                    </div>
+
+{/* ========== SITE PHOTOS SECTION ========== */}
                     <div className="mb-8">
                         <div className="flex items-center justify-between mb-4">
                             <h4 className="text-sm font-bold text-gray-800 uppercase flex items-center gap-2">

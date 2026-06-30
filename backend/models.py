@@ -63,10 +63,25 @@ class Work(Base):
     assigned_officer_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     assignment_status = Column(String, default="Pending") # Pending, Completed
     inspection_deadline = Column(DateTime, nullable=True) 
+
+    # --- File Movement / Workflow Tracking ---
+    # These describe WHERE the physical file currently sits in the DMF approval pipeline.
+    # They are updated only from inside the portal (the "live file register") and are
+    # never touched by the Google Sheet sync, so manual tracking data is always preserved.
+    current_stage = Column(String, nullable=True)    # lifecycle stage e.g. "Tender", "MB / Bill"
+    current_holder = Column(String, nullable=True)   # desk holding the file now e.g. "Finance Officer"
+    stage_since = Column(DateTime, nullable=True)    # when the file reached the current holder/stage
+
     assigned_officer = relationship("User")
     inspections = relationship("Inspection", back_populates="work")
     work_photos = relationship("WorkPhoto", back_populates="work", order_by="WorkPhoto.uploaded_at.desc()")
     assignments = relationship("WorkAssignment", back_populates="work", cascade="all, delete-orphan")
+    file_movements = relationship(
+        "FileMovement",
+        back_populates="work",
+        cascade="all, delete-orphan",
+        order_by="FileMovement.moved_at.desc()"
+    )
 
 class WorkAssignment(Base):
     __tablename__ = "work_assignments"
@@ -122,3 +137,21 @@ class SystemMetadata(Base):
     key = Column(String, primary_key=True, index=True)
     value = Column(String, nullable=True)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+class FileMovement(Base):
+    """
+    One row per physical file movement (audit trail of the DMF approval pipeline).
+    This is the digital version of the paper "file register" / WhatsApp one-line update:
+    every time a file changes hands, a single row is logged here.
+    """
+    __tablename__ = "file_movements"
+    id = Column(Integer, primary_key=True, index=True)
+    work_id = Column(Integer, ForeignKey("works.id"), index=True)
+    stage = Column(String, nullable=True)        # lifecycle stage at this point
+    holder = Column(String, nullable=True)       # who received the file
+    note = Column(Text, nullable=True)           # optional one-line remark
+    moved_by = Column(String, nullable=True)     # username that logged the movement
+    moved_at = Column(DateTime, default=datetime.datetime.utcnow)
+    days_in_previous = Column(Integer, nullable=True)  # days the file spent at the previous desk
+
+    work = relationship("Work", back_populates="file_movements")
